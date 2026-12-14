@@ -9,7 +9,7 @@ const state = {
   availableWorksheets: [],
   filterUnregisterHandlers: [],
   debounceTimer: null,
-  debounceDelayMs: 400,
+  debounceDelayMs: 900,
   activeAbortController: null,
   prefetchAbortController: null,
   isTableauEnvironment: false,
@@ -17,9 +17,45 @@ const state = {
   activeTopic: 'overview',
   allTopics: ['overview', 'desil', 'wilayah', 'integrasi', 'anggaran', 'temuan'],
   cachedInsights: {}, // { overview: '', desil: '', wilayah: '', integrasi: '', anggaran: '', temuan: '' }
+  lastFingerprint: null,
   isGenerating: false,
   extractedPayload: null
 };
+
+const CACHE_STORAGE_KEY = 'dtsen_insight_cache_v2';
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const CACHE_MAX_ENTRIES = 20;
+
+function readSessionCache(fingerprint) {
+  try {
+    const raw = sessionStorage.getItem(CACHE_STORAGE_KEY);
+    if (!raw) return null;
+    const store = JSON.parse(raw);
+    const entry = store[fingerprint];
+    if (!entry || !entry.ts || (Date.now() - entry.ts > CACHE_TTL_MS)) {
+      return null;
+    }
+    return entry.insights || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeSessionCache(fingerprint, insightsObj) {
+  try {
+    const raw = sessionStorage.getItem(CACHE_STORAGE_KEY);
+    const store = raw ? JSON.parse(raw) : {};
+    store[fingerprint] = { ts: Date.now(), insights: insightsObj };
+    const keys = Object.keys(store);
+    if (keys.length > CACHE_MAX_ENTRIES) {
+      keys.sort((a, b) => (store[a].ts || 0) - (store[b].ts || 0));
+      for (let i = 0; i < keys.length - CACHE_MAX_ENTRIES; i++) {
+        delete store[keys[i]];
+      }
+    }
+    sessionStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(store));
+  } catch (e) {}
+}
 
 // DOM Elements
 const elements = {
@@ -177,7 +213,6 @@ function onTableauFilterChanged() {
   setLoadingState(true, isEn ? 'Updating DTSEN data...' : 'Sedang menganalisis dan memproses insight...');
 
   state.debounceTimer = setTimeout(() => {
-    state.cachedInsights = {};
     triggerDataExtractionAndAnalysis();
   }, state.debounceDelayMs);
 }
@@ -210,6 +245,9 @@ async function triggerDataExtractionAndAnalysis() {
       const allAppliedFilters = [];
 
       for (const ws of state.availableWorksheets) {
+        if (window.DtsenAggregator && !window.DtsenAggregator.shouldReadWorksheet(ws.name)) {
+          continue;
+        }
         try {
           const summaryData = await ws.getSummaryDataAsync({ maxRows: 100 });
           const wsFilters = await ws.getFiltersAsync();
@@ -264,11 +302,17 @@ async function triggerDataExtractionAndAnalysis() {
         }
       }
 
+      const agg = window.DtsenAggregator;
+      const dedupFilters = agg ? agg.deduplicateFilters(allAppliedFilters) : allAppliedFilters;
+      const compactSummary = agg
+        ? agg.buildCompactSummary(combinedSheetsData, dedupFilters, state.dashboard.name || 'Executive Dashboard DTSEN')
+        : null;
+
       payload = {
         dashboardName: state.dashboard.name || 'Executive Dashboard DTSEN',
-        totalRows: totalDataRows,
-        appliedFilters: allAppliedFilters,
-        sheetsData: combinedSheetsData,
+        appliedFilters: dedupFilters,
+        compactSummary: compactSummary,
+        sheetsData: compactSummary ? [] : combinedSheetsData,
         language: state.language
       };
 
@@ -276,21 +320,57 @@ async function triggerDataExtractionAndAnalysis() {
       payload = getDemoDtsenPayload();
     }
 
+    const agg = window.DtsenAggregator;
+    const fingerprint = agg
+      ? agg.computeFingerprint(payload.compactSummary || payload.sheetsData, payload.appliedFilters, state.language)
+      : null;
+
+    // 1. Fingerprint Dedup: if data & filters didn't change, keep current insights (0 tokens!)
+    if (fingerprint && fingerprint === state.lastFingerprint && state.cachedInsights[state.activeTopic]) {
+      state.isGenerating = false;
+      renderInsightMarkdown(state.cachedInsights[state.activeTopic]);
+      setLoadingState(false);
+      return;
+    }
+
+    // 2. Browser Session Cache hit (0 tokens!)
+    if (fingerprint) {
+      const cached = readSessionCache(fingerprint);
+      if (cached && cached[state.activeTopic]) {
+        state.lastFingerprint = fingerprint;
+        state.cachedInsights = { ...cached };
+        state.isGenerating = false;
+        renderInsightMarkdown(state.cachedInsights[state.activeTopic]);
+        setLoadingState(false);
+        const missing = state.allTopics.filter(t => !state.cachedInsights[t]);
+        if (missing.length > 0) {
+          launchBackgroundBatchPrefetch(payload, missing, fingerprint, state.prefetchAbortController.signal);
+        }
+        return;
+      }
+    }
+
+    state.lastFingerprint = fingerprint;
+    state.cachedInsights = {};
     state.extractedPayload = payload;
 
-    // STEP 1: Fast Priority Fetch for Active Topic (takes only ~2.5 - 3.0s!)
+    // STEP 1: Fast Priority Fetch for Active Topic (~2-3s)
     const activeResult = await fetchSingleTopic(state.activeTopic, payload, currentSignal);
     
     state.isGenerating = false;
 
     if (activeResult && activeResult.insight) {
       state.cachedInsights[state.activeTopic] = activeResult.insight;
+      if (fingerprint) writeSessionCache(fingerprint, state.cachedInsights);
       renderInsightMarkdown(activeResult.insight);
       setLoadingState(false);
     }
 
-    // STEP 2: Silent Background Prefetching for remaining topics
-    launchBackgroundPrefetch(payload, state.prefetchAbortController.signal);
+    // STEP 2: Single Batch Request for all 5 remaining topics (2x Hybrid Architecture!)
+    const remainingTopics = state.allTopics.filter(t => t !== state.activeTopic && !state.cachedInsights[t]);
+    if (remainingTopics.length > 0) {
+      launchBackgroundBatchPrefetch(payload, remainingTopics, fingerprint, state.prefetchAbortController.signal);
+    }
 
   } catch (error) {
     state.isGenerating = false;
@@ -337,32 +417,39 @@ async function fetchSingleTopic(topicName, basePayload, signal) {
 }
 
 /**
- * Silent Background Prefetch for Remaining Topics
+ * Silent Background Batch Prefetch for Remaining 5 Topics in 1 Request
  */
-async function launchBackgroundPrefetch(basePayload, abortSignal) {
-  const remainingTopics = state.allTopics.filter(t => t !== state.activeTopic && !state.cachedInsights[t]);
+async function launchBackgroundBatchPrefetch(basePayload, remainingTopics, fingerprint, abortSignal) {
+  if (!remainingTopics || remainingTopics.length === 0 || abortSignal.aborted) return;
 
-  for (const topic of remainingTopics) {
-    if (abortSignal.aborted) break;
+  try {
+    const res = await fetchWithRetry('/api/generate-dtsen-insight', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...basePayload,
+        topics: remainingTopics
+      }),
+      signal: abortSignal
+    }, 2, 1200);
 
-    try {
-      const res = await fetchSingleTopic(topic, basePayload, abortSignal);
-      if (res && res.insight) {
-        state.cachedInsights[topic] = res.insight;
-        console.log(`[Tableau AI DTSEN] Prefetched topic '${topic}' silently in background.`);
-
-        // If user is currently looking at this topic tab, render it instantly!
-        if (state.activeTopic === topic) {
-          renderInsightMarkdown(res.insight);
-          setLoadingState(false);
+    if (res && res.insights && typeof res.insights === 'object') {
+      remainingTopics.forEach(topic => {
+        if (res.insights[topic]) {
+          state.cachedInsights[topic] = res.insights[topic];
         }
+      });
+      if (fingerprint) writeSessionCache(fingerprint, state.cachedInsights);
+      console.log(`[Tableau AI DTSEN] Batch-prefetched ${remainingTopics.length} topics in 1 request.`);
+
+      if (state.cachedInsights[state.activeTopic]) {
+        renderInsightMarkdown(state.cachedInsights[state.activeTopic]);
+        setLoadingState(false);
       }
-    } catch (e) {
-      if (e.name === 'AbortError') {
-        break;
-      }
-      console.warn(`[Tableau AI DTSEN] Silent prefetch for topic '${topic}' skipped:`, e);
     }
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    console.warn('[Tableau AI DTSEN] Silent batch prefetch skipped:', e);
   }
 }
 

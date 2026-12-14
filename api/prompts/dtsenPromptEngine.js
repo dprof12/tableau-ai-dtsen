@@ -237,16 +237,20 @@ export function buildUserPrompt(payload) {
   const {
     dashboardName = 'Executive Dashboard DTSEN',
     appliedFilters = [],
+    compactSummary = null,
     sheetsData = [],
     targetTopic = 'all'
   } = payload;
 
   const filterText = appliedFilters.length > 0
     ? appliedFilters.map(f => `${f.fieldName}: ${f.appliedValues?.join(', ') || 'Semua'}`).join(' | ')
-    : 'Semua Filter Aktif';
+    : 'Semua Wilayah / Semua Filter Aktif';
 
   let formattedDataText = '';
-  if (sheetsData && sheetsData.length > 0) {
+  if (compactSummary && typeof compactSummary === 'object') {
+    formattedDataText = `*(Seluruh angka, persentase, selisih disparitas, dan unit cost di bawah ini telah dihitung secara presisi oleh sistem. Gunakan angka-angka ini langsung tanpa menghitung ulang secara spekulatif.)*\n` +
+      JSON.stringify(compactSummary);
+  } else if (sheetsData && sheetsData.length > 0) {
     formattedDataText = sheetsData.map(sheet => {
       return `#### Lembar Visual: ${sheet.worksheetName}\n` + buildMarkdownTable(sheet.columns, sheet.rows);
     }).join('\n\n');
