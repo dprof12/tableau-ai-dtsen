@@ -19,6 +19,8 @@ const state = {
   cachedInsights: {}, // { overview: '', desil: '', wilayah: '', integrasi: '', anggaran: '', temuan: '' }
   lastFingerprint: null,
   isGenerating: false,
+  isPrefetching: false,
+  generationId: 0,
   extractedPayload: null
 };
 
@@ -110,7 +112,36 @@ function switchTopic(newTopic) {
     return;
   }
 
-  // 2. If not yet in cache (still being processed by sequential background loop), show loading state
+  // 2. If not yet in cache:
+  // If nothing is currently fetching, trigger an immediate on-demand recovery fetch so it never spins forever
+  if (!state.isGenerating && !state.isPrefetching && state.extractedPayload) {
+    setLoadingState(true, 'Sedang menyiapkan insight untuk topik ini...');
+    const genId = state.generationId;
+    const signal = state.activeAbortController ? state.activeAbortController.signal : undefined;
+    fetchSingleTopic(newTopic, state.extractedPayload, signal)
+      .then(res => {
+        if (genId !== state.generationId) return;
+        if (res && res.insight) {
+          state.cachedInsights[newTopic] = res.insight;
+          if (state.lastFingerprint) writeSessionCache(state.lastFingerprint, state.cachedInsights);
+          if (state.activeTopic === newTopic) {
+            renderInsightMarkdown(res.insight);
+            setLoadingState(false);
+          }
+        } else if (state.activeTopic === newTopic) {
+          showError('Gagal memuat insight untuk topik ini.');
+        }
+      })
+      .catch(err => {
+        if (err && err.name === 'AbortError') return;
+        if (genId === state.generationId && state.activeTopic === newTopic) {
+          showError(err.message || 'Gagal memuat insight untuk topik ini.');
+        }
+      });
+    return;
+  }
+
+  // 3. Otherwise, still being processed by active/background request
   setLoadingState(true, 'Sedang menyiapkan insight untuk topik ini...');
 }
 
@@ -221,6 +252,8 @@ function onTableauFilterChanged() {
  * 5. Extract Data & Execute Fast Hybrid Priority + Background Prefetch
  */
 async function triggerDataExtractionAndAnalysis() {
+  const myGenId = ++state.generationId;
+
   // Abort previous priority & background requests
   if (state.activeAbortController) {
     state.activeAbortController.abort();
@@ -234,6 +267,7 @@ async function triggerDataExtractionAndAnalysis() {
   const currentSignal = state.activeAbortController.signal;
 
   state.isGenerating = true;
+  state.isPrefetching = false;
   setLoadingState(true, 'Sedang menganalisis dan memproses insight...');
 
   try {
@@ -325,6 +359,8 @@ async function triggerDataExtractionAndAnalysis() {
       ? agg.computeFingerprint(payload.compactSummary || payload.sheetsData, payload.appliedFilters, state.language)
       : null;
 
+    if (myGenId !== state.generationId) return;
+
     // 1. Fingerprint Dedup: if data & filters didn't change, keep current insights (0 tokens!)
     if (fingerprint && fingerprint === state.lastFingerprint && state.cachedInsights[state.activeTopic]) {
       state.isGenerating = false;
@@ -333,30 +369,27 @@ async function triggerDataExtractionAndAnalysis() {
       return;
     }
 
-    // 2. Browser Session Cache hit (0 tokens!)
-    if (fingerprint) {
-      const cached = readSessionCache(fingerprint);
-      if (cached && cached[state.activeTopic]) {
-        state.lastFingerprint = fingerprint;
-        state.cachedInsights = { ...cached };
-        state.isGenerating = false;
-        renderInsightMarkdown(state.cachedInsights[state.activeTopic]);
-        setLoadingState(false);
-        const missing = state.allTopics.filter(t => !state.cachedInsights[t]);
-        if (missing.length > 0) {
-          launchBackgroundBatchPrefetch(payload, missing, fingerprint, state.prefetchAbortController.signal);
-        }
-        return;
-      }
-    }
-
+    // 2. Browser Session Cache hit (merge partial cache instead of wiping!)
+    const existingCached = fingerprint ? (readSessionCache(fingerprint) || {}) : {};
     state.lastFingerprint = fingerprint;
-    state.cachedInsights = {};
+    state.cachedInsights = { ...existingCached };
     state.extractedPayload = payload;
+
+    if (state.cachedInsights[state.activeTopic]) {
+      state.isGenerating = false;
+      renderInsightMarkdown(state.cachedInsights[state.activeTopic]);
+      setLoadingState(false);
+      const missingFromCache = state.allTopics.filter(t => !state.cachedInsights[t]);
+      if (missingFromCache.length > 0) {
+        launchBackgroundBatchPrefetch(payload, missingFromCache, fingerprint, myGenId, state.prefetchAbortController.signal);
+      }
+      return;
+    }
 
     // STEP 1: Fast Priority Fetch for Active Topic (~2-3s)
     const activeResult = await fetchSingleTopic(state.activeTopic, payload, currentSignal);
-    
+    if (myGenId !== state.generationId) return;
+
     state.isGenerating = false;
 
     if (activeResult && activeResult.insight) {
@@ -366,10 +399,10 @@ async function triggerDataExtractionAndAnalysis() {
       setLoadingState(false);
     }
 
-    // STEP 2: Single Batch Request for all 5 remaining topics (2x Hybrid Architecture!)
+    // STEP 2: Single Batch Request for all remaining topics (2x Hybrid Architecture!)
     const remainingTopics = state.allTopics.filter(t => t !== state.activeTopic && !state.cachedInsights[t]);
     if (remainingTopics.length > 0) {
-      launchBackgroundBatchPrefetch(payload, remainingTopics, fingerprint, state.prefetchAbortController.signal);
+      launchBackgroundBatchPrefetch(payload, remainingTopics, fingerprint, myGenId, state.prefetchAbortController.signal);
     }
 
   } catch (error) {
@@ -419,9 +452,10 @@ async function fetchSingleTopic(topicName, basePayload, signal) {
 /**
  * Silent Background Batch Prefetch for Remaining 5 Topics in 1 Request
  */
-async function launchBackgroundBatchPrefetch(basePayload, remainingTopics, fingerprint, abortSignal) {
+async function launchBackgroundBatchPrefetch(basePayload, remainingTopics, fingerprint, genId, abortSignal) {
   if (!remainingTopics || remainingTopics.length === 0 || abortSignal.aborted) return;
 
+  state.isPrefetching = true;
   try {
     const res = await fetchWithRetry('/api/generate-dtsen-insight', {
       method: 'POST',
@@ -433,6 +467,8 @@ async function launchBackgroundBatchPrefetch(basePayload, remainingTopics, finge
       signal: abortSignal
     }, 2, 1200);
 
+    if (genId !== state.generationId) return;
+
     if (res && res.insights && typeof res.insights === 'object') {
       remainingTopics.forEach(topic => {
         if (res.insights[topic]) {
@@ -441,15 +477,40 @@ async function launchBackgroundBatchPrefetch(basePayload, remainingTopics, finge
       });
       if (fingerprint) writeSessionCache(fingerprint, state.cachedInsights);
       console.log(`[Tableau AI DTSEN] Batch-prefetched ${remainingTopics.length} topics in 1 request.`);
-
-      if (state.cachedInsights[state.activeTopic]) {
-        renderInsightMarkdown(state.cachedInsights[state.activeTopic]);
-        setLoadingState(false);
-      }
     }
   } catch (e) {
-    if (e.name === 'AbortError') return;
-    console.warn('[Tableau AI DTSEN] Silent batch prefetch skipped:', e);
+    if (e && e.name === 'AbortError') return;
+    console.warn('[Tableau AI DTSEN] Silent batch prefetch failed:', e);
+  } finally {
+    if (genId === state.generationId) {
+      state.isPrefetching = false;
+    }
+  }
+
+  // Recovery guard: if user switched to a tab whose insight is still missing, fetch it directly so it never spins forever
+  if (genId === state.generationId && !abortSignal.aborted) {
+    if (state.cachedInsights[state.activeTopic]) {
+      renderInsightMarkdown(state.cachedInsights[state.activeTopic]);
+      setLoadingState(false);
+    } else {
+      try {
+        const singleRes = await fetchSingleTopic(state.activeTopic, basePayload, abortSignal);
+        if (genId !== state.generationId) return;
+        if (singleRes && singleRes.insight) {
+          state.cachedInsights[state.activeTopic] = singleRes.insight;
+          if (fingerprint) writeSessionCache(fingerprint, state.cachedInsights);
+          renderInsightMarkdown(singleRes.insight);
+          setLoadingState(false);
+        } else {
+          showError('Gagal memuat insight untuk topik ini.');
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (genId === state.generationId) {
+          showError(err.message || 'Gagal memuat insight untuk topik ini.');
+        }
+      }
+    }
   }
 }
 

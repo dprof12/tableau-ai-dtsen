@@ -111,7 +111,7 @@ export default async function handler(req, res) {
       (Array.isArray(targetTopic)) ||
       (typeof targetTopic === 'string' && targetTopic.includes(',')) ||
       targetTopic === 'batch';
-    const maxTokens = isBatchReq ? 2200 : (targetTopic === 'all' ? 2600 : 550);
+    const maxTokens = isBatchReq ? 3200 : (targetTopic === 'all' ? 3600 : 550);
 
     let rawJsonText = '';
     let usageMeta = null;
